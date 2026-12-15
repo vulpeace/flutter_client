@@ -1,0 +1,152 @@
+name: Fork Android Stable FCM
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      version: ${{ steps.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: refs/heads/stable
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Record stable release source
+        id: source
+        run: |
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/app_version.py read
+
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: axi92/flutter-action@72633a794ba0b23276fa4fc465a6cacb758a90c5
+        with:
+          channel: stable
+          flutter-version: 3.50.2
+
+      - name: Configure Firebase and push relay in the temporary checkout
+        env:
+          GOOGLE_SERVICES_JSON_ANDROID: ${{ secrets.GOOGLE_SERVICES_JSON_ANDROID }}
+          PUSH_RELAY_ORIGIN: ${{ secrets.PUSH_RELAY_ORIGIN }}
+        run: |
+          dart tool/configure_build.dart --profile=android-fcm
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          origin = os.environ['PUSH_RELAY_ORIGIN'].strip().removesuffix('/')
+          if not re.fullmatch(r'https://[a-zA-Z0-9][a-zA-Z0-9.-]*(?::[0-9]+)?', origin):
+              raise SystemExit('Set PUSH_RELAY_ORIGIN to an HTTPS origin without a path')
+          if urlsplit(origin).port == 0:
+              raise SystemExit('Invalid relay port')
+
+          # Fail if upstream changes the declaration instead of silently using its relay.
+          relay = Path('lib/core/push/web_push/web_push_relay.dart')
+          source = relay.read_text()
+          default = "const String kPushRelayOrigin = 'https://push.fluxer.com';"
+          if source.count(default) != 1:
+              raise SystemExit('Upstream relay declaration changed. Review the fork workflow.')
+          relay.write_text(source.replace(default, f"const String kPushRelayOrigin = '{origin}';"))
+
+          raw = os.environ['GOOGLE_SERVICES_JSON_ANDROID']
+          try:
+              config = json.loads(raw)
+              project = config['project_info']
+              client = next(c for c in config['client']
+                            if c['client_info']['android_client_info']['package_name'] == 'com.fluxer')
+              android = dict(apiKey=client['api_key'][0]['current_key'],
+                             appId=client['client_info']['mobilesdk_app_id'],
+                             messagingSenderId=project['project_number'],
+                             projectId=project['project_id'],
+                             storageBucket=project.get('storage_bucket'))
+          except (ValueError, KeyError, IndexError, TypeError, StopIteration):
+              raise SystemExit('Provide GOOGLE_SERVICES_JSON_ANDROID for com.fluxer')
+          Path('android/app/google-services.json').write_text(raw)
+          os.environ['FIREBASE_OPTIONS_JSON'] = json.dumps({'android': android})
+          subprocess.run(['dart', 'tool/write_firebase_options.dart', '--environment=stable'], check=True)
+          PY
+
+      - name: Prepare stable FCM dependencies
+        run: |
+          rustup show active-toolchain || rustup toolchain install stable
+          targets="aarch64-linux-android armv7-linux-androideabi x86_64-linux-android"
+          rustup target add $targets
+          (cd fluxer && rustup toolchain install && rustup target add $targets)
+          flutter config --enable-native-assets
+          bash tool/apply_macos_pub_overrides.sh
+          flutter pub get
+          dart run build_runner build
+
+      - name: Configure release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -eu
+          umask 077
+          printf '%s' "${ANDROID_KEYSTORE_BASE64:?}" | base64 --decode > "$RUNNER_TEMP/upload.jks"
+          cat > android/key.properties <<PROPERTIES
+          storeFile=$RUNNER_TEMP/upload.jks
+          storePassword=${ANDROID_KEYSTORE_PASSWORD:?}
+          keyAlias=${ANDROID_KEY_ALIAS:?}
+          keyPassword=${ANDROID_KEY_PASSWORD:?}
+          PROPERTIES
+
+      - name: Build APK and bundle with the stable pubspec version
+        run: |
+          timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          for format in apk appbundle; do
+            flutter build "$format" --release --flavor stableFcm \
+              --dart-define-from-file=tool/dart_defines/stable.json \
+              --dart-define=PUSH_PROVIDER=fcm \
+              --dart-define=BUILD_TIMESTAMP="$timestamp"
+          done
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: fork-stable-fcm
+          path: |
+            build/app/outputs/flutter-apk/app-stablefcm-release.apk
+            build/app/outputs/bundle/stableFcmRelease/*.aab
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+        with:
+          name: fork-stable-fcm
+          path: release
+
+      - name: Publish signed Android binaries to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          apk=release/flutter-apk/app-stablefcm-release.apk
+          bundles=(release/bundle/stableFcmRelease/*.aab)
+          [[ -s "$apk" && ${#bundles[@]} == 1 && -s "${bundles[0]}" ]]
+          tag="fork-v${VERSION}-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" "$apk" "${bundles[0]}" \
+            --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --latest \
+            --title "Android Stable FCM $VERSION (build $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT)" \
+            --notes "Install the APK on Android. The AAB is for distribution through an app store."
