@@ -11,7 +11,7 @@ jobs:
     runs-on: macos-26
     outputs:
       commit: ${{ steps.source.outputs.commit }}
-      version: ${{ steps.source.outputs.version }}
+      version: ${{ steps.source.outputs.release_drafter_version }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -81,9 +81,8 @@ jobs:
       - name: Prepare stable FCM dependencies
         run: |
           rustup show active-toolchain || rustup toolchain install stable
-          targets="aarch64-linux-android armv7-linux-androideabi x86_64-linux-android"
-          rustup target add $targets
-          (cd fluxer && rustup toolchain install && rustup target add $targets)
+          rustup target add aarch64-linux-android
+          (cd fluxer && rustup toolchain install && rustup target add aarch64-linux-android)
           flutter config --enable-native-assets
           bash tool/apply_macos_pub_overrides.sh
           flutter pub get
@@ -106,22 +105,18 @@ jobs:
           keyPassword=${ANDROID_KEY_PASSWORD:?}
           PROPERTIES
 
-      - name: Build APK and bundle with the stable pubspec version
+      - name: Build signed ARM64 APK
         run: |
-          timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          for format in apk appbundle; do
-            flutter build "$format" --release --flavor stableFcm \
-              --dart-define-from-file=tool/dart_defines/stable.json \
-              --dart-define=PUSH_PROVIDER=fcm \
-              --dart-define=BUILD_TIMESTAMP="$timestamp"
-          done
+          flutter build apk --release --flavor stableFcm \
+            --target-platform android-arm64 --split-per-abi \
+            --dart-define-from-file=tool/dart_defines/stable.json \
+            --dart-define=PUSH_PROVIDER=fcm \
+            --dart-define=BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: fork-stable-fcm
-          path: |
-            build/app/outputs/flutter-apk/app-stablefcm-release.apk
-            build/app/outputs/bundle/stableFcmRelease/*.aab
+          path: build/app/outputs/flutter-apk/app-arm64-v8a-stablefcm-release.apk
           if-no-files-found: error
 
   publish:
@@ -135,18 +130,15 @@ jobs:
           name: fork-stable-fcm
           path: release
 
-      - name: Publish signed Android binaries to GitHub Releases
+      - name: Publish signed ARM64 APK to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
           COMMIT: ${{ needs.build.outputs.commit }}
         run: |
           set -euo pipefail
-          apk=release/flutter-apk/app-stablefcm-release.apk
-          bundles=(release/bundle/stableFcmRelease/*.aab)
-          [[ -s "$apk" && ${#bundles[@]} == 1 && -s "${bundles[0]}" ]]
-          tag="fork-v${VERSION}-${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
-          gh release create "$tag" "$apk" "${bundles[0]}" \
+          apk=release/app-arm64-v8a-stablefcm-release.apk
+          test -s "$apk"
+          gh release create "v$VERSION" "$apk" \
             --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --latest \
-            --title "Android Stable FCM $VERSION (build $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT)" \
-            --notes "Install the APK on Android. The AAB is for distribution through an app store."
+            --title "$VERSION" --notes ""
